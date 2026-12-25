@@ -107,12 +107,43 @@ updates:
           - "minor"
           - "patch"
 
-  # The base image in the Dockerfile. Compose service images (postgres, redis, …)
-  # are pinned to the majors production runs and are bumped deliberately, not by
-  # bot, so they are not listed here. A `docker-compose` entry added later must `ignore`
-  # `version-update:semver-major`: auto-merge takes what the gate passes, and a gate that
-  # starts no container says nothing about a database major. The vendored
-  # `test_ci_workflow_contract.py` fails one that does not.
+  # The compose service images. Majors are ignored for all of them: a database's major is
+  # a session of its own that carries its data across, node's is a runtime move, and
+  # auto-merge takes what the gate passes, which starts no container. The vendored
+  # `test_ci_workflow_contract.py` fails an entry without the ignore.
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+    assignees:
+      - alexandrec90
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+
+  # The hook revs in `.pre-commit-config.yaml`. One group by pattern, never by
+  # `update-types`: Dependabot cannot read the `v` a rev starts with as a version, so a
+  # hook's major arrives in the group too. `devkit`'s own rev moves with its adoption.
+  - package-ecosystem: pre-commit
+    directory: /
+    schedule:
+      interval: weekly
+    assignees:
+      - alexandrec90
+    groups:
+      hooks:
+        patterns:
+          - "*"
+    ignore:
+      - dependency-name: "*devkit*"
+
+  # The base image in the Dockerfile.
   - package-ecosystem: docker
     directory: /
     schedule:
@@ -120,11 +151,10 @@ updates:
     assignees:
       - alexandrec90
     ignore:
-      # A Python base-image bump reads as semver-MINOR (3.12 -> 3.14), and it would
-      # sail straight through auto-merge — while uv.lock is resolved
-      # for 3.12 and the PR Gate runs 3.12, neither
-      # of which the image bump touches, and no gate job builds the image at all.
-      # The runtime moves together with the lock and the workflows, deliberately.
+      # A Python base-image bump reads as semver-MINOR (3.14 -> 3.15), and it would
+      # sail straight through auto-merge, while the PR Gate and the host .venv stay on
+      # the old version, which the image bump does not touch, and no gate job builds the
+      # image at all. The runtime moves everywhere at once, deliberately.
       - dependency-name: "python"
         update-types:
           - "version-update:semver-major"
