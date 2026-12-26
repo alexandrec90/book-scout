@@ -35,8 +35,11 @@ link to the moment each one comes up.
    structured-output (JSON schema) request. Each item returned has title, author, quote,
    start time, strength and confidence.
 4. **Normalize**: match each title and author against the Open Library search API to get
-   the canonical title, author and work ID. This also fixes misspellings from
-   auto-captions. An item with no match is kept and flagged as unverified.
+   the canonical title, author and work ID. The search usually returns
+   nothing when a word is misspelled, as auto-captions often do to names, so look up the
+   title and author together, then the title alone, then the author alone, and keep the
+   result closest to what was heard. An item with no close match, such as one with both title and author
+   misheard, is kept and flagged as unverified.
 5. **Store**: write mentions to Postgres, keyed by video ID and work, so a video is never
    processed twice and the aggregates can be queried.
 

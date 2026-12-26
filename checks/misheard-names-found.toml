@@ -1,0 +1,25 @@
+request = """
+Robo QA of PR #32, "Add the project brief". The brief's pipeline says matching each title
+and author against the Open Library search API "also fixes misspellings from
+auto-captions". So a book whose title or author the captions misheard is still found, by
+the lookups the brief describes, and the brief says nothing of the search that is untrue.
+"""
+symptom = """
+On 2026-12-26 the live search found 3 of 3 books spelled correctly and 0 of 3 with a
+misheard name ("thinking fast and slow kahnemann", "antifragil talib", "sapiens harare"):
+every word sent has to match, so a misspelling returns nothing.
+"""
+asked = "2026-12-26"
+run = ['{python} "{checkout}/checks/misheard_names_found.py" "{checkout}"']
+
+# Sentences in the brief saying the search itself corrects a misspelling. It does not.
+[measure.claims_search_corrects_spelling]
+max = 0
+
+# Lookups the Normalize step names, of: title and author, title alone, author alone.
+[measure.lookups_described]
+min = 3
+
+# Books found on the live API by those lookups, of four with one misheard name each.
+[measure.misheard_books_found]
+min = 4
