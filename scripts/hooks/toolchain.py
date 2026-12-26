@@ -27,12 +27,19 @@ position to spend the time.
 
 **`rerun_in_venv` is the one caller that does**, because its caller is the one about
 to fail without it: a test or lint runner started by an interpreter that lacks pytest
-or ruff. A `claude --worktree` tree arrives with no `.venv`, and nothing can provision
-it at creation -- Claude Code runs its git with hooks off, and no agent hook is wired --
-so every session in one used to hit `No module named pytest`, provision by hand, and
-file the same friction. A tree that *has* a `.venv` is re-synced on the same path once
+or ruff, or that has them and is not the tree's own (`wants_tree_venv`): a machine Python
+with pytest runs the tests, and then lacks the packages they import. A `claude
+--worktree` tree arrives with no `.venv`, and nothing can provision it at creation --
+Claude Code runs its git with hooks off, and no agent hook is wired -- so every
+session in one used to hit `No module named pytest`, provision by hand, and file the
+same friction. A tree that *has* a `.venv` is re-synced on the same path once
 its lock is newer than the venv's last install (`resync_if_stale`), since a merge that
-adds a package is the same `No module named` one step later. Building the tree's own
+adds a package is the same `No module named` one step later, and so is one missing the
+tool's own console script (`incomplete_venv`). One on another Python than
+`[python] version` is rebuilt, or the run stops (`moved_pin`). A run that still cannot
+get the tool stops with `report_unprovisioned` instead of an import error, because
+project sessions run their tests through this and are told never to provision by hand
+(`.claude/rules/session-scope.md`). Building the tree's own
 `.venv` at that first run, instead of borrowing the checkout's, is deliberate: a project
 installed editable points its venv at the checkout's `src/`, so a borrowed one would
 test the checkout's code, not the branch's.
@@ -52,6 +59,7 @@ import importlib.util
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -62,6 +70,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness_config
 import sibling_pins
+import venv_pin
 import worktree_tiers
 
 # The Python toolchain, in the order the ladder reads them.
@@ -150,6 +159,13 @@ def dependency_files(root: Path) -> tuple[Path, ...]:
     return ()
 
 
+def borrowed_venv(root: Path) -> bool:
+    """Whether `root`'s `.venv` is a link to another tree's, which is that tree's to change."""
+    venv = root / ".venv"
+    # `is_junction` is 3.12's; a consumer's runner may be started by an older one.
+    return venv.is_symlink() or bool(getattr(venv, "is_junction", lambda: False)())
+
+
 def stale_dependency(root: Path) -> Path | None:
     """The dependency file changed since `.venv` was last installed from, or None.
 
@@ -162,8 +178,7 @@ def stale_dependency(root: Path) -> Path | None:
     """
     venv = root / ".venv"
     try:
-        # `is_junction` is 3.12's; a consumer's runner may be started by an older one.
-        if venv.is_symlink() or getattr(venv, "is_junction", lambda: False)():
+        if borrowed_venv(root):
             return None
         marks = [
             mark.stat().st_mtime
@@ -224,6 +239,26 @@ def frontend_fix(root: Path, frontend_dir: str) -> str:
     """
     verb = "ci" if (root / frontend_dir / "package-lock.json").is_file() else "install"
     return f"npm {verb} --prefix {frontend_dir}"
+
+
+def provision_frontend(root: Path, frontend_dir: str, run: Runner = subprocess.run) -> bool:
+    """Install the `[frontend]` tier's `node_modules` with `frontend_fix`'s command.
+
+    The test runner's answer to a tree with no vitest, which used to be a failure telling
+    the session to run `npm ci` itself: a session doing the bootstrap by hand is the turn
+    this module exists to save. `npm` is found on `PATH` first, since on Windows it is
+    `npm.cmd`, which a bare name in an argv does not reach. Never raises.
+    """
+    npm = shutil.which("npm")
+    if npm is None:
+        print("toolchain: no npm on PATH; cannot install node_modules", file=sys.stderr)
+        return False
+    verb, *rest = frontend_fix(root, frontend_dir).split()[1:]
+    print(
+        f"toolchain: no node_modules here; installing: npm {verb} {' '.join(rest)}",
+        file=sys.stderr,
+    )
+    return _install_step(root, (npm, verb, *rest), run)
 
 
 def path_sources(root: Path) -> tuple[str, ...]:
@@ -521,6 +556,7 @@ def provision_python(
     cfg: harness_config.Config | None = None,
     run: Runner = subprocess.run,
     stale: Path | None = None,
+    lacking: str = "",
 ) -> bool:
     """Install `root`'s Python toolchain with the command `missing_toolchain` names.
 
@@ -530,7 +566,8 @@ def provision_python(
     path dependency the tree cannot see would fail `uv sync` with a message naming the
     path and not the reason, or when the manifest's `install_command` needs a shell
     (`install_argvs`). With `stale` -- the dependency file newer than an existing venv --
-    it re-syncs that venv, skipping the step that would create it.
+    it re-syncs that venv, skipping the step that would create it; with `lacking` -- a
+    tool the existing venv has no console script for (`incomplete_venv`) -- the same.
     """
     config = harness_config.load(root) if cfg is None else cfg
     blockers = missing_path_sources(root)
@@ -540,21 +577,29 @@ def provision_python(
     steps = install_argvs(root, config.python.install_command, config.python.version)
     if fix and not steps:
         print(f"toolchain: {fix} needs a shell; run it yourself", file=sys.stderr)
-    if stale is not None:
+    if stale is not None or lacking:
         steps = tuple(step for step in steps if not creates_venv(step))
     if blockers or not steps:
         return False
-    if stale is None:
-        print(f"toolchain: no .venv here; provisioning it: {fix}", file=sys.stderr)
-    else:
-        line = " && ".join(shlex.join(step) for step in steps)
-        print(f"toolchain: .venv predates {stale.name}; re-syncing it: {line}", file=sys.stderr)
+    print(f"toolchain: {_install_reason(fix, steps, stale, lacking)}", file=sys.stderr)
     if not all(_install_step(root, step, run) for step in steps):
         return False
     if not venv_python(root).is_file():
         return False
     (root / ".venv" / SYNC_STAMP).touch()
     return True
+
+
+def _install_reason(
+    fix: str, steps: Sequence[Sequence[str]], stale: Path | None, lacking: str
+) -> str:
+    """What `provision_python` says it is about to run, and why."""
+    line = " && ".join(shlex.join(step) for step in steps)
+    if lacking:
+        return f".venv has no {lacking}; installing into it: {line}"
+    if stale is None:
+        return f"no .venv here; provisioning it: {fix}"
+    return f".venv predates {stale.name}; re-syncing it: {line}"
 
 
 def _install_step(root: Path, step: Sequence[str], run: Runner) -> bool:
@@ -616,10 +661,13 @@ def rerun_target(
 ) -> Path | None:
     """The tree's `.venv` interpreter to re-run a runner under, or None to carry on here.
 
-    None while this interpreter has `module` -- the runner already works, and this
-    changes nothing about it -- and inside a re-run. Otherwise the tree's `.venv`,
-    provisioned first when it is missing. CI never provisions: its environment is the
-    workflow's to build, and an install there would hide a broken setup step.
+    None inside a re-run, and while this interpreter has `module` and is the one to use
+    (`wants_tree_venv` says when it is not). Otherwise the tree's `.venv`, provisioned
+    first when it is missing. An interpreter that has `module` is left only for a venv
+    seen to have it too: one that cannot be given it would turn a run that works into a
+    failure. CI never provisions, and never leaves an interpreter that has `module`: its
+    environment is the workflow's to build, and an install there would hide a broken
+    setup step.
 
     Whichever way the run goes, a tree `.venv` it is about to use -- this interpreter, or
     the re-run's -- is re-synced first when its lock moved on since (`stale_dependency`):
@@ -632,15 +680,168 @@ def rerun_target(
     if environ.get(RERUN_ENV):
         return None
     moved = align_path_sources(root, environ)
+    ci = bool(environ.get("CI"))
     lacking = not has_module(module)
-    if (lacking or runs_tree_venv(root)) and not environ.get("CI"):
+    leaving = lacking or (not ci and wants_tree_venv(root, module))
+    if (leaving or runs_tree_venv(root)) and not ci:
         resync_if_stale(root, run, moved)
-    if not lacking:
+    if not leaving or not completed_venv(root, module, run, ci):
         return None
-    target = venv_python(root)
-    if not target.is_file() and (environ.get("CI") or not provision_python(root, run=run)):
-        return None
-    return target
+    return venv_python(root) if lacking or has_console_script(root, module) else None
+
+
+def completed_venv(root: Path, module: str, run: Runner, ci: bool) -> bool:
+    """Whether `root` has a `.venv`, once a missing one is built and one without `module`
+    is given it. In CI neither is: what is there is what there is."""
+    if ci:
+        return venv_python(root).is_file()
+    if not venv_python(root).is_file() and not provision_python(root, run=run):
+        return False
+    if incomplete_venv(root, module):
+        provision_python(root, run=run, lacking=module)
+    return True
+
+
+def in_container(marker: Path = Path("/.dockerenv")) -> bool:
+    """Whether this process runs in a Docker container, whose image holds the packages."""
+    return marker.exists()
+
+
+def wants_tree_venv(root: Path, module: str) -> bool:
+    """Whether a run under this interpreter, which has `module`, belongs in `root`'s `.venv`.
+
+    A machine Python someone once installed pytest into satisfied "has the tool", so four
+    sessions' tests ran on it beside a complete `.venv` and failed on `duckdb` and
+    `psycopg`, which only the `.venv` had. So: the tree has a `.venv` and this is not it,
+    or the tree is a linked worktree (`.git` is a file), which a session was given bare
+    and which is to be provisioned. A plain checkout with no `.venv` keeps the
+    interpreter its owner chose. A tool with no console script is not judged, since
+    nothing on disk says the `.venv` has it.
+    """
+    if module not in CONSOLE_SCRIPTS or runs_tree_venv(root) or in_container():
+        return False
+    return venv_python(root).is_file() or (root / ".git").is_file()
+
+
+def has_console_script(root: Path, module: str) -> bool:
+    """Whether `root`'s `.venv` holds `module`'s console script, in either OS's spelling."""
+    scripts = venv_python(root).parent
+    return any((scripts / name).is_file() for name in (module, f"{module}.exe"))
+
+
+def incomplete_venv(root: Path, module: str) -> bool:
+    """Whether `root`'s own `.venv` has an interpreter but no `module` console script.
+
+    A bare `uv run pytest` builds exactly that -- the project's runtime dependencies and
+    none of its dev extras -- and the runner then re-ran itself under a venv that could
+    not import pytest either, so the session went on to provision by hand (#806). Judged
+    from the script on disk, so no interpreter is spawned; a borrowed venv is the
+    checkout's (`stale_dependency`), and a tool that ships no script is not judged.
+    """
+    try:
+        if borrowed_venv(root):
+            return False
+        if not venv_python(root).is_file() or module not in CONSOLE_SCRIPTS:
+            return False
+        return not has_console_script(root, module)
+    except OSError:
+        return False
+
+
+# The tools a runner re-runs itself for, each installed with a console script of its own
+# name: a module outside this set has no script to look for, so its absence says nothing.
+CONSOLE_SCRIPTS = frozenset({"pytest", "ruff", "mypy"})
+
+# What a runner exits with when this tree cannot be given the tool it needs: not a test
+# result, so neither pytest's codes (0-5) nor the re-run's own.
+UNPROVISIONED = 3
+FRICTION_FILE = Path("logs") / "friction.md"
+
+
+def report_unprovisioned(root: Path, module: str, script: Path) -> int:
+    """Say once that this tree cannot run `script`, leave it in the friction file, and
+    answer `UNPROVISIONED`.
+
+    The runner used to carry on and die on `No module named pytest`, which read as the
+    session's to fix, so it provisioned by hand. Failing here says it is not: the fix
+    pass files the friction line on the harness ledger, and the session stops. The line
+    is the same at every recurrence, so one defect is one finding. Never raises.
+    """
+    print(
+        f"toolchain: could not give this tree a {module} to run {script.name} with (the "
+        f"lines above say why). {NOT_YOURS}",
+        file=sys.stderr,
+    )
+    _leave_friction(
+        root,
+        f"{script.name}: toolchain.py could not provision this tree's .venv with {module}; "
+        "its stderr says why",
+    )
+    return UNPROVISIONED
+
+
+NOT_YOURS = (
+    f"Not yours to fix: it is in {FRICTION_FILE.as_posix()} for the fix pass. Do not "
+    "install anything by hand; stop and say so in your report."
+)
+
+
+def _leave_friction(root: Path, line: str) -> None:
+    """Append `line` to the tree's friction file. Never raises."""
+    try:
+        path = root / FRICTION_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(f"- {line}\n")
+    except OSError:
+        pass
+
+
+def moved_pin(root: Path, module: str, env: Mapping[str, str]) -> str:
+    """The pinned Python when this run is about to use a `.venv` of `root`'s built on
+    another one, else "".
+
+    `stale_dependency` dates files and never reads the version, so a `[python] version`
+    moved from 3.12 to 3.14 was tested under the existing 3.12 `.venv` and printed as
+    passed (95794d50). Not judged where nothing here may install: CI, a re-run, a
+    container, a borrowed `.venv`, or a run that stays on its own interpreter.
+    """
+    if env.get("CI") or env.get(RERUN_ENV) or in_container() or borrowed_venv(root):
+        return ""
+    uses = runs_tree_venv(root) or not has_module(module) or wants_tree_venv(root, module)
+    return venv_pin.moved(root)[1] if uses else ""
+
+
+def rebuild_on_pin(root: Path, env: Mapping[str, str], run: Runner) -> str:
+    """ "" once `root`'s `.venv` is rebuilt on its pin, else why not (`venv_pin.rebuild`)."""
+    align_path_sources(root, env)
+    return venv_pin.rebuild(
+        root, lambda: "" if provision_python(root, run=run) else "the install did not finish"
+    )
+
+
+def report_off_pin(root: Path, pin: str, script: Path, why: str) -> int:
+    """Say why `script` will not run on the Python the pin left, and answer `UNPROVISIONED`.
+
+    A `.venv` in use is most often this very interpreter's, which another one can rebuild,
+    so that is said and not filed; anything else is the harness's, as in
+    `report_unprovisioned`.
+    """
+    print(f"toolchain: .devkit.toml pins Python {pin}, and {why}", file=sys.stderr)
+    if why.startswith(venv_pin.IN_USE):
+        print(
+            f"toolchain: run {script.name} with the machine's `python`, not the .venv's; if "
+            "that says the same, stop what is running from .venv first.",
+            file=sys.stderr,
+        )
+        return UNPROVISIONED
+    print(f"toolchain: {NOT_YOURS}", file=sys.stderr)
+    _leave_friction(
+        root,
+        f"{script.name}: toolchain.py could not rebuild this tree's .venv on the pinned "
+        "Python; its stderr says why",
+    )
+    return UNPROVISIONED
 
 
 def rerun_in_venv(
@@ -651,19 +852,31 @@ def rerun_in_venv(
     env: Mapping[str, str] | None = None,
     run: Runner = subprocess.run,
 ) -> int | None:
-    """Run `script` again under the tree's `.venv` when this interpreter lacks `module`.
+    """Run `script` again under the tree's `.venv` when this interpreter lacks `module`,
+    or has it and is not the tree's own.
 
     The exit code of that run, or None when the caller should carry on itself -- see
     `rerun_target`. The re-run's streams are the caller's own, so its status line and
-    artifact path reach the terminal exactly as a direct run's would.
+    artifact path reach the terminal exactly as a direct run's would. Outside CI, a run
+    that still has no `module` -- provisioning failed, or the re-run's venv lacks it too
+    -- ends here with `report_unprovisioned` rather than on an import error. A `.venv`
+    the project's Python pin has moved past is rebuilt first, or the run stops
+    (`report_off_pin`): a pass on the old Python says nothing about the new one.
     """
     environ = dict(os.environ if env is None else env)
-    target = rerun_target(root, module, environ, run)
+    pin = moved_pin(root, module, environ)
+    if pin and (refused := rebuild_on_pin(root, environ, run)):
+        return report_off_pin(root, pin, script, refused)
+    # Just rebuilt: this interpreter is the old Python, or one that never was the tree's.
+    target = venv_python(root) if pin else rerun_target(root, module, environ, run)
     if target is None:
+        if not environ.get("CI") and not has_module(module):
+            return report_unprovisioned(root, module, script)
         return None
-    print(
-        f"toolchain: this interpreter has no {module}; re-running under {target}", file=sys.stderr
-    )
+    why = "is not the tree's .venv" if has_module(module) else f"has no {module}"
+    if pin:
+        why = f"is not the .venv just rebuilt on Python {pin}"
+    print(f"toolchain: this interpreter {why}; re-running under {target}", file=sys.stderr)
     environ[RERUN_ENV] = "1"
     done = run([str(target), str(script), *argv], cwd=root, env=environ, check=False)
     return done.returncode

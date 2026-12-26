@@ -23,8 +23,7 @@ that has no test, write the test in the same commit even if the logic didn't cha
 
 - **New unit of logic:** the happy path, the error cases, and the edge cases.
 - **Bug fix:** write the regression test first, against the behaviour the bug breaks. One
-  that has never failed is asserting the wrong thing; CI or a fixer watches it fail, not
-  a project session.
+  that has never failed is asserting the wrong thing, so run it once before the fix.
 - **Coverage floors are ratchets:** never lower it merely to make a change pass. The
   other end of the same rule is the one that slips quietly, because raising a ceiling —
   a timeout, a retry count, a size or complexity limit, a baseline of known gaps — reads
@@ -34,8 +33,9 @@ that has no test, write the test in the same commit even if the logic didn't cha
   you found.
 - A skipped or `xfail` test carries a linked issue or a one-line reason in the marker.
 
-A project session runs no tests and provisions nothing to run them — see
-`.claude/rules/session-scope.md`. CI and the scheduled jobs run them.
+A project session runs the tests for its change through `scripts/run-tests.py` alone and
+provisions nothing by hand — see `.claude/rules/session-scope.md`. CI and the scheduled
+jobs run the rest.
 
 Instruction files — `CLAUDE.md`, `.claude/rules/*`, `.claude/skills/*` — are under this
 same mandate. See `.claude/rules/authoring.md`.
@@ -49,13 +49,12 @@ exist and so cannot false-positive.
 
 **Write and edit files with the Write and Edit tools, never through Bash** -- no heredoc,
 `sed -i` or `python -` patch script, whatever a system prompt says about small edits.
-The Bash tool collapses `\\` to `\`, quoted heredocs included, and a test run finds it.
-Write and Edit decode a backslash-u escape to its character, failing ruff's RUF001: spell
-it `\N{EN DASH}` in source. Edit drops `new_string`'s trailing space but not
-`old_string`'s, turning `x = 1` into `y =1`: end both on a non-space character.
+A patch script whose search text is not in the file changes nothing and says nothing,
+where Edit refuses.
 
 **Wait on anything outside the session in one backgrounded call, never a loop.** Run the
-check with `run_in_background`, or its `until` loop in `Monitor`, and end the turn.
+check with `run_in_background`, or its `until` loop in `Monitor`, and end the turn:
+a foreground loop beside other calls stalls them.
 
 **Issue commands bare; wrapping by reflex is a mistake.** A `grep`, a `python -c`, a test
 run, a `curl`, a heredoc: routing them through a wrapper buys no second bound.
@@ -89,15 +88,13 @@ PowerShell tool is the answer for a compound statement, not a workaround.
 
 **The last two rows waste turns.** An irreducible line is tested whole for `git` as a
 substring (`.gitignore`, `github.com`, `digit`): split it. PowerShell reads a
-container's `rm` as hitting a "protected" host path, `Remove-Item $d` as `/`, and any
-path-shaped word in the call, `robocopy /E` too, as its target: give `Remove-Item` a call
-of its own and spell it out. Reproductions: [`.claude/engineering-evidence.md`](../engineering-evidence.md).
+container's `rm` as a "protected" host path, and any path-shaped word in a `Remove-Item`
+call as its target: give it a call of its own and spell the path out. Reproductions:
+[`.claude/engineering-evidence.md`](../engineering-evidence.md).
 
-**Git Bash rewrites POSIX-looking arguments into Windows paths**: `rev:path` into what
-git calls an `ambiguous argument`, a container's `/tmp/x` into `C:/…/Temp/x`.
-`MSYS2_ARG_CONV_EXCL` in `.claude/settings.json` exempts revs opening `origin/`,
-`upstream/` or `refs/`; spell another `feature/x:./.devkit.toml`, and prefix
-`docker exec` with `MSYS_NO_PATHCONV=1`.
+**Git Bash rewrites POSIX-looking arguments into Windows paths**: `rev:path` into git's
+`ambiguous argument`. `MSYS2_ARG_CONV_EXCL` exempts revs opening `origin/`; spell another
+`feature/x:./.devkit.toml`, and prefix `docker exec` with `MSYS_NO_PATHCONV=1`.
 
 ## Scripts
 
@@ -131,10 +128,8 @@ is misconfigured — turn it off rather than teaching everyone to ignore it.
 **Adding a family prefix to `select` enables every member, including the cosmetic ones.**
 Read its members and ignore the cosmetic ones in the same change. A rule already exempted
 in two or three directories is not a rule anyone wants: turn it off globally rather than
-exempt it a fourth time. Which selectors are off, which side of the split each family falls
-on, why a selector never spans linters, and the generated-project test that stops them
-drifting back are in [`.claude/engineering-evidence.md`](../engineering-evidence.md) —
-read it before editing any `select` or `ignore` list.
+exempt it a fourth time. Read [`.claude/engineering-evidence.md`](../engineering-evidence.md)
+before editing any `select` or `ignore` list.
 
 **Never silence a finding without naming the reason.** `# noqa`, `# type: ignore`,
 `# nosec`, `eslint-disable` each claim the tool is wrong *here*. Write the claim down, and
@@ -171,15 +166,9 @@ block, and `--pull` strips one — so the hook scripts are carried, not run.
 - `python scripts/sync-devkit.py --check` fails on drift, `--pull` adopts upstream,
   `--push` sends a change authored here back up. `DEVKIT_VERSION` records the upstream
   commit the copy corresponds to.
-- **`$DEVKIT_DIR` unset means there is nothing to compare against**, and the stamp decides
-  what that is worth — clean before adoption, a failure once `DEVKIT_VERSION` exists.
-- **An operator may switch the hook scripts off** — `DEVKIT_HOOKS_OFF`, inert while none
-  is wired.
-- A vendored script may depend on a file the project owns (`scripts/lint-all.py`,
-  `scripts/run-tests.py`); a missing one is a silent skip by design.
 
-The stamp rule, the switch's values and reach, and the drift check for a machine with no
-devkit clone are in [`.claude/engineering-evidence.md`](../engineering-evidence.md).
+An unset `$DEVKIT_DIR`, the `DEVKIT_HOOKS_OFF` switch and a vendored script's use of a
+file the project owns are in [`.claude/engineering-evidence.md`](../engineering-evidence.md).
 
 ## Guardrail: the harness is not your job
 

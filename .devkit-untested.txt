@@ -11,6 +11,7 @@ scripts/e2e.py::pytest_argv
 scripts/e2e.py::pytest_id
 scripts/e2e.py::run_env
 scripts/e2e.py::split_args
+scripts/e2e.py::unreported
 scripts/e2e.py::verdict
 scripts/hooks/codex-session-start.py::git_path
 scripts/hooks/enforce-capped-bash.py::block_message
@@ -52,6 +53,7 @@ scripts/lint-all.py::not_clean_reason
 scripts/lint-all.py::nothing_to_do
 scripts/lint-all.py::pinned_sdk
 scripts/lint-all.py::python_targets
+scripts/lint-all.py::reformatted_files
 scripts/lint-all.py::rerun_in_tree_venv
 scripts/lint-all.py::run_tool
 scripts/lint-all.py::scope_unknown
@@ -100,8 +102,10 @@ scripts/run-tests.py::frontend_run
 scripts/run-tests.py::frontend_sources
 scripts/run-tests.py::frontend_tier
 scripts/run-tests.py::harness_tier
+scripts/run-tests.py::note_friction
 scripts/run-tests.py::pinned_sdk
 scripts/run-tests.py::plain
+scripts/run-tests.py::provision_frontend
 scripts/run-tests.py::rerun_in_tree_venv
 scripts/run-tests.py::run_desktop
 scripts/run-tests.py::run_pytest
@@ -110,6 +114,7 @@ scripts/run-tests.py::scope_note
 scripts/run-tests.py::sdk_listed
 scripts/run-tests.py::tests_for
 scripts/run-tests.py::unsummarised
+scripts/run-tests.py::vendored_toolchain
 scripts/run-tests.py::vitest_related
 scripts/run-tests.py::with_basetemp
 scripts/run-tests.py::with_contracts

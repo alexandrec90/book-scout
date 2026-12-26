@@ -489,9 +489,8 @@ def rerun_in_tree_venv(module: str, argv: list[str] | None) -> int | None:
     Without it, a fresh `claude --worktree` tree with no `.venv` lints *clean*: every
     tool is `-m` under an interpreter that lacks it, so `_missing_module` skips them
     all. The vendored `scripts/hooks/toolchain.py` provisions the tree with this
-    project's own install command and runs this script again inside it; where this
-    interpreter already has `module`, or the vendored copy predates that, nothing
-    changes.
+    project's own install command and runs this script again inside it; its
+    `rerun_target` says when this interpreter is kept.
 
     Imported by name at run time, not by an `import` statement: the vendored tree is on
     no mypy search path here, so a run naming this file reported `import-not-found` on
@@ -681,8 +680,20 @@ def applied_fixes(output: str) -> list[str]:
     return [f"{path} -- {', '.join(codes)}" for path, codes in files]
 
 
+def reformatted_files(diff: str) -> list[str]:
+    """The files a `ruff format --diff` run would rewrite, read off its `+++` headers.
+
+    A format rewrites as silently as an unsafe fix: on an uncommitted merge `--changed`
+    takes the merged-in files into scope, and a run that said only "lint-all: clean"
+    rewrote them into the session's commit. The `+++` header is the one per-file line
+    every ruff version prints; colour is stripped first, as for `applied_fixes`.
+    """
+    rows = ANSI.sub("", diff).splitlines()
+    return [row[4:].strip().replace("\\", "/") for row in rows if row.startswith("+++ ")]
+
+
 def _fix_python(scope: list[str]) -> None:
-    """`ruff check --fix` then `ruff format` over `scope`, saying what the fix rewrote."""
+    """`ruff check --fix` then `ruff format` over `scope`, saying what each rewrote."""
     no_fix = [arg for path in NO_FIX_SCOPE for arg in ("--exclude", path)]
     fix = ["check", *scope, "--fix", "--unsafe-fixes", "--show-fixes", *no_fix]
     fixed = subprocess.run(
@@ -694,11 +705,17 @@ def _fix_python(scope: list[str]) -> None:
     )
     for line in applied_fixes(fixed.stdout or ""):
         print(f"  ruff --fix changed {line}")
-    subprocess.run(
-        [sys.executable, "-m", "ruff", "format", *scope, *no_fix],
+    ruff_format = [sys.executable, "-m", "ruff", "format", *scope, *no_fix]
+    diff = subprocess.run(
+        [*ruff_format, "--diff"],
         cwd=REPO_ROOT,
         capture_output=True,
+        encoding="utf-8",
+        errors="replace",
     )
+    for path in reformatted_files(diff.stdout or ""):
+        print(f"  ruff format rewrote {path}")
+    subprocess.run(ruff_format, cwd=REPO_ROOT, capture_output=True)
 
 
 def _python_passes(targets: list[str], scoped: bool) -> str:

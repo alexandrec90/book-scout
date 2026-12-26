@@ -26,7 +26,8 @@ last sentence stands in the way.
 
 ## An environment that cannot run the checks is part of the fix
 
-Project sessions run no checks and never provision; a fixer does both. A fixer that
+Project sessions test only through `scripts/run-tests.py`, which provisions the tree,
+and stop where it cannot; a fixer runs every check and provisions by hand. A fixer that
 finds the linter or the tests unable to *start* fixes that in the same session. A
 missing `.venv` or `node_modules`, or a runtime off the project's pin, for example. It
 does not mention the problem in passing, write `logs/fix-blocked.md` over it, or leave
@@ -38,9 +39,21 @@ it: the next fixer on this machine hits the same wall.
 2. If that command cannot close the gap and is the project's own script, extend it, with
    tests, in the same change. The pattern is `uv venv --python`: fetch the pinned
    version into a per-user cache, not the machine's.
-3. Only a gap that needs something outside the repository is a blocker: admin rights,
-   a credential, a paid service. Write that in `logs/fix-blocked.md` and lead the report
-   with it.
+3. Only a gap that needs the owner is a blocker: a browser sign-in with their account, a
+   PC that is off, a payment, publishing a private repository. Write that in
+   `logs/fix-blocked.md` and lead the report with it.
+
+**Admin rights are never a blocker.** Every PC's SSH login is an administrator's at High
+integrity: run the elevated command yourself with `ssh <host>`, and on this PC through a
+peer (`ssh <peer>`, then `ssh <this PC's hostname, lower-cased>`: no PC's fleet block in
+`~/.ssh/config` lists itself, and every peer's names it that way). That hop can land in
+Windows PowerShell 5, which refuses `&&` and mangles quoting nested through two hops: put
+the commands in a `.ps1` on that PC and run it with
+`powershell -NoProfile -ExecutionPolicy Bypass -File <path>`, never `pwsh`, which an SSH
+login may be unable to start. A setting or secret another PC already has is copied
+over SSH, never printed. A step written for "a person" anywhere else -- an install, an
+environment variable, an `rmdir`, a reboot, a disabled job -- is yours to take; the pass
+shows the owner only the four kinds above (`harness_triage.PERSON_ONLY`).
 
 **Then fix why it was open** if what cut the checkout is the fix pass's own dispatcher:
 the next tree it cuts would arrive just as empty. A `claude --worktree` tree is bare by
@@ -104,13 +117,16 @@ did not need to:
 - **Is the obstacle an instruction?** If it is one written for project sessions, the
   table above answers it.
 - **Is the PR obsolete?** Its change already on the base, or a newer PR superseding it.
-  Then closing it is the fix: `gh pr close <n> --delete-branch --comment` saying why,
-  and the intent says so. A red PR is never left open for nobody.
+  Then closing it is the fix: `gh pr close <n> --comment` saying why, and the intent
+  says so. Leave its branch: reconcile reaps the tree behind it, as `ship-intent.md`
+  says. A red PR is never left open for nobody.
 - **Is the fix another PR's merge?** That PR is open, in this repository or another,
   and nothing short of merging it turns yours green. Merging is not a fixer's, and it is
   none of the three blockers either: write `logs/fix-blocked.md` with a line
   `Waits on: https://github.com/<owner>/<repo>/pull/<n>`, and the pass holds this
-  problem until that PR closes, then sends the next fixer.
+  problem until that PR closes, then sends the next fixer. A fix already merged in devkit
+  that no devkit release carries yet is the same wait: name that devkit PR, and the pass
+  holds this until a release has it.
 - **Is it an outage at a site this repository reads?** The same line, with the https URL
   that has to answer: `Waits on: https://<site>/<path>`. The pass holds the problem until
   a GET of it returns a body, then re-runs the red run. Check first that the site is what

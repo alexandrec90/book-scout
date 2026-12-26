@@ -813,6 +813,23 @@ def test_git_head_parses_sha(monkeypatch):
     assert sh.git_head(Path(".")) == "deadbee"
 
 
+def test_git_head_stamps_the_full_sha_whatever_the_clone_abbreviates_to(tmp_path):
+    """34ebf63d: `--short` wrote `b952a81` in one clone and `b952a81a` in another for
+    one commit, and two adoptions conflicted on DEVKIT_VERSION alone."""
+    import subprocess as _sp
+
+    def git(*args: str) -> str:
+        done = _sp.run(["git", "-C", str(tmp_path), *args], capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    git("init", "-q")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+    git("config", "core.abbrev", "9")
+    full = git("rev-parse", "HEAD")
+    assert sh.git_head(tmp_path) == full and len(full) == 40
+
+
 def test_git_head_none_on_failure(monkeypatch):
     import subprocess as _sp
 
@@ -2014,6 +2031,8 @@ ON = "[frontend]\nenabled = true\n"
 ON_WEB = '[frontend]\nenabled = true\ndir = "web"\nsrc = "web/src/"\n'
 ON_FLAT = '[frontend]\nenabled = true\ndir = "."\nsrc = "src/"\n'
 OFF = "[frontend]\nenabled = false\n"
+# The frontend tier's one file at the same path on both sides, whatever `src` says.
+SHOW_SKILL = ".claude/skills/show/SKILL.md"
 
 
 def test_the_gated_tier_is_absent_where_the_frontend_tier_is_off(tmp_path):
@@ -2029,7 +2048,11 @@ def test_the_gated_tier_is_absent_where_the_frontend_tier_is_off(tmp_path):
 def test_the_gated_tier_resolves_at_the_consumers_own_source_prefix(tmp_path):
     on = _consumer(tmp_path / "on", ON_WEB)
     assert sh.frontend_src(on) == "web/src/"
-    assert sh.gated_paths(on) == ("web/src/worktreePort.ts", "web/src/worktreePort.test.ts")
+    assert sh.gated_paths(on) == (
+        "web/src/worktreePort.ts",
+        "web/src/worktreePort.test.ts",
+        SHOW_SKILL,
+    )
     assert set(sh.MANIFEST) < set(sh.manifest_for(on))
 
 
@@ -2064,6 +2087,7 @@ def test_the_gated_tier_is_off_until_the_bootstrap_pull_has_landed(tmp_path):
     assert delivered.gated_paths(root) == (
         "frontend/src/worktreePort.ts",
         "frontend/src/worktreePort.test.ts",
+        SHOW_SKILL,
     )
 
 
@@ -2078,6 +2102,7 @@ def test_devkits_own_paths_for_the_gated_tier_never_depend_on_a_consumer():
     assert sh.gated_source_paths() == (
         "frontend/src/worktreePort.ts",
         "frontend/src/worktreePort.test.ts",
+        SHOW_SKILL,
         "scripts/desktop.py",
         "scripts/hooks/tests/test_desktop.py",
         "scripts/devkit_notify.py",
@@ -2107,12 +2132,14 @@ def test_the_two_gates_resolve_independently(tmp_path):
     assert sh.gated_paths(both) == (
         "web/src/worktreePort.ts",
         "web/src/worktreePort.test.ts",
+        SHOW_SKILL,
         *DESKTOP_FILES,
     )
     desk = _consumer(tmp_path / "desk", DESKTOP_ON)
     assert set(sh.gated_source_paths_off(desk)) == {
         "frontend/src/worktreePort.ts",
         "frontend/src/worktreePort.test.ts",
+        SHOW_SKILL,
         "scripts/devkit_notify.py",
         "scripts/hooks/tests/test_devkit_notify.py",
     }
@@ -2199,8 +2226,12 @@ def test_a_consumers_gated_path_is_not_devkits_and_the_two_are_not_interchangeab
     the only way out was another release.
     """
     flat = _consumer(tmp_path / "flat", ON_FLAT)
-    assert sh.gated_paths(flat) == ("src/worktreePort.ts", "src/worktreePort.test.ts")
-    assert set(sh.gated_paths(flat)).isdisjoint(sh.gated_source_paths())
+    assert sh.gated_paths(flat) == (
+        "src/worktreePort.ts",
+        "src/worktreePort.test.ts",
+        SHOW_SKILL,
+    )
+    assert set(sh.gated_paths(flat)) & set(sh.gated_source_paths()) == {SHOW_SKILL}
 
     # Where a consumer's layout DOES match devkit's the two agree, which is why the bug
     # survived review and every default-layout project's gate stayed green.
@@ -2222,9 +2253,10 @@ def test_the_on_disk_check_asks_a_flat_consumer_for_its_own_path(tmp_path):
 
     present, absent = _gated_expectations(flat, vendored=True)
 
-    assert present == ("src/worktreePort.ts", "src/worktreePort.test.ts")
+    assert present == ("src/worktreePort.ts", "src/worktreePort.test.ts", SHOW_SKILL)
     # Derived, not listed: a literal here went red the day a third gate (notify) landed.
-    off = tuple(p for p in sh.gated_source_paths() if not p.startswith("frontend/"))
+    on = ("frontend/", SHOW_SKILL)
+    off = tuple(p for p in sh.gated_source_paths() if not p.startswith(on))
     assert absent == off, "only the tiers it keeps off are looked for as a leak"
     assert set(DESKTOP_FILES + NOTIFY_FILES) <= set(absent)
     assert "frontend/src/worktreePort.ts" not in present
@@ -2283,6 +2315,7 @@ def test_a_pull_delivers_the_gated_file_only_where_the_tier_is_on(tmp_path, monk
             "scripts/hooks/x.py": "upstream",
             "frontend/src/worktreePort.ts": "vendored",
             "frontend/src/worktreePort.test.ts": "vendored test",
+            SHOW_SKILL: "vendored skill",
         },
     )
     monkeypatch.setattr(sh, "MANIFEST", ("scripts/hooks/x.py",))
@@ -2366,6 +2399,7 @@ def test_a_single_package_consumer_adopts_the_gated_tier(tmp_path, monkeypatch):
             "scripts/hooks/x.py": "upstream",
             "frontend/src/worktreePort.ts": "vendored",
             "frontend/src/worktreePort.test.ts": "vendored test",
+            SHOW_SKILL: "vendored skill",
         },
     )
     monkeypatch.setattr(sh, "MANIFEST", ("scripts/hooks/x.py",))
@@ -2394,6 +2428,7 @@ def test_a_check_reports_real_drift_at_the_translated_path(tmp_path, monkeypatch
             "scripts/hooks/x.py": "upstream",
             "frontend/src/worktreePort.ts": "vendored",
             "frontend/src/worktreePort.test.ts": "vendored test",
+            SHOW_SKILL: "vendored skill",
         },
     )
     monkeypatch.setattr(sh, "MANIFEST", ("scripts/hooks/x.py",))
@@ -2420,6 +2455,7 @@ def test_a_push_sends_the_gated_file_back_to_devkits_layout(tmp_path, monkeypatc
             "scripts/hooks/x.py": "upstream",
             "frontend/src/worktreePort.ts": "vendored",
             "frontend/src/worktreePort.test.ts": "vendored test",
+            SHOW_SKILL: "vendored skill",
         },
     )
     monkeypatch.setattr(sh, "MANIFEST", ("scripts/hooks/x.py",))

@@ -6,7 +6,7 @@ Extract book and author recommendations from video transcripts, with a web dashb
 
 | Layer | Choice |
 | --- | --- |
-| Language | Python 3.12 |
+| Language | Python 3.14 |
 | Database | PostgreSQL |
 | ORM / Migrations | SQLAlchemy 2 (async) + Alembic |
 | Container | Docker + Docker Compose |

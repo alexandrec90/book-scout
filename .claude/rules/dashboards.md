@@ -12,6 +12,9 @@ paths:
 
 Vendored from devkit, like `engineering.md`: change it there.
 
+**Building one? Use the `create-dashboard` skill.** devkit already serves, starts, stops
+and redeploys every project's dashboard, so a new one is never built from scratch.
+
 **A dashboard request hands over what a worker already computed. It never computes.**
 The worker is a scheduled job, a collector, or a background thread of the server that
 writes its result where the request reads it. A request that aggregates, scans files,
@@ -38,6 +41,10 @@ worker runs in the default suite. One that needs the real stack goes in `ci_e2e`
 that needs this workstation's data goes in `local`. A mark says what kind of test it is,
 and the tier decides where it runs. When devkit's gateway serves this project's
 dashboard, adopting a devkit release turns the switch on here, in the adoption's own PR.
+
+**Every page's `<title>` names the project**, and a subpage puts its own name first
+("Holdings · D2 Trader"): a tab showing only "Overview" cannot be told from another
+dashboard's. The same vendored test fails while no page's title does.
 
 Raising `budget_ms` relaxes a gate, so the ceiling rule in
 `.claude/rules/engineering.md` applies to it.

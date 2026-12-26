@@ -589,6 +589,243 @@ def test_no_rerun_returns_none_and_runs_nothing(tmp_path):
     assert run.calls == []
 
 
+# --- a tree that cannot be given the tool: stop, and leave it for the fix pass ---------
+
+
+def _scripts(root: Path, *names: str) -> None:
+    """An existing tree `.venv` holding these console scripts beside its interpreter."""
+    python = tc.venv_python(root)
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_text("", encoding="utf-8")
+    for name in names:
+        (python.parent / name).write_text("", encoding="utf-8")
+
+
+@pytest.mark.parametrize("env", [{}, {tc.RERUN_ENV: "1"}], ids=["first-run", "the-rerun"])
+def test_a_tree_that_cannot_get_the_tool_stops_with_a_friction_line(tmp_path, capsys, env):
+    """#806: the runner carried on to `No module named pytest`, which a session read as its
+    own to fix, and it provisioned by hand. Now it stops, says the tree is the harness's
+    problem, and leaves one stable line for the fix pass to file."""
+    root = _checkout(tmp_path, LOCKED)
+    run = FakeRun(root, returncode=1)
+    script = root / "scripts" / "run-tests.py"
+    code = tc.rerun_in_venv(root, ABSENT, script, [], env=env, run=run)
+    assert code == tc.UNPROVISIONED
+    err = capsys.readouterr().err
+    assert "Do not install anything by hand" in err
+    friction = (root / tc.FRICTION_FILE).read_text(encoding="utf-8")
+    assert friction == (
+        f"- run-tests.py: toolchain.py could not provision this tree's .venv with {ABSENT}; "
+        "its stderr says why\n"
+    )
+    tc.rerun_in_venv(root, ABSENT, script, [], env=env, run=run)
+    lines = (root / tc.FRICTION_FILE).read_text(encoding="utf-8").splitlines()
+    assert lines[0] == lines[1], "the same words every time, so the ledger groups them"
+
+
+def test_ci_never_stops_for_a_missing_tool(tmp_path):
+    """CI builds its own environment; a missing tool there is the workflow's red."""
+    root = _checkout(tmp_path, LOCKED)
+    code = tc.rerun_in_venv(root, ABSENT, root / "x.py", [], env={"CI": "1"}, run=FakeRun(root))
+    assert code is None
+    assert not (root / tc.FRICTION_FILE).exists()
+
+
+def test_report_unprovisioned_never_raises_on_an_unwritable_tree(tmp_path, capsys):
+    blocker = tmp_path / "logs"
+    blocker.write_text("a file where the directory goes", encoding="utf-8")
+    assert tc.report_unprovisioned(tmp_path, "pytest", tmp_path / "x.py") == tc.UNPROVISIONED
+    assert "could not give this tree a pytest" in capsys.readouterr().err
+
+
+def test_incomplete_venv_is_an_interpreter_with_no_script_for_the_tool(tmp_path):
+    root = _checkout(tmp_path, LOCKED)
+    assert not tc.incomplete_venv(root, "pytest"), "no venv: provisioning, not completion"
+    _scripts(root)
+    assert tc.incomplete_venv(root, "pytest")
+    assert not tc.incomplete_venv(root, ABSENT), "no script to look for, nothing to judge"
+    _scripts(root, "pytest.exe" if os.name == "nt" else "pytest")
+    assert not tc.incomplete_venv(root, "pytest")
+    assert tc.incomplete_venv(root, "ruff")
+
+
+def test_a_venv_built_by_a_bare_uv_run_gets_its_dev_tools_installed(tmp_path, monkeypatch, capsys):
+    """`uv run pytest` makes a `.venv` with no dev extras. The runner re-ran itself under
+    it and died on the import, so the session ran `uv sync` by hand. Completed instead,
+    never recreated: `uv venv` over the venv fails on Windows while it runs."""
+    root = _checkout(tmp_path, {"pyproject.toml": PYPROJECT})
+    _scripts(root)
+    monkeypatch.setattr(tc, "has_module", lambda module: False)  # the suite's own has pytest
+    run = FakeRun(root)
+    assert tc.rerun_target(root, "pytest", env={}, run=run) == tc.venv_python(root)
+    assert [cmd for cmd, _ in run.calls] == [["uv", "pip", "install", "-e", ".[dev]"]]
+    assert ".venv has no pytest; installing into it" in capsys.readouterr().err
+
+
+# --- a machine interpreter that happens to have the tool -------------------------------
+
+
+PYTEST_SCRIPT = "pytest.exe" if os.name == "nt" else "pytest"
+
+
+def _linked(root: Path) -> None:
+    """Make `root` look like a linked worktree: `.git` is a pointer file."""
+    (root / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+
+
+def _this_python_has_the_tool(monkeypatch, container: bool = False) -> None:
+    monkeypatch.setattr(tc, "has_module", lambda module: True)
+    monkeypatch.setattr(tc, "in_container", lambda: container)
+
+
+def test_a_machine_python_that_has_pytest_still_hands_over_to_the_trees_venv(
+    tmp_path, monkeypatch, capsys
+):
+    """b135add2, df9228d0, f85eda0a, 387eb040: the machine's Python had pytest and ruff, so
+    the runners stayed on it beside a complete `.venv`, and the project's own packages
+    were what went missing."""
+    root = _checkout(tmp_path, LOCKED)
+    _scripts(root, PYTEST_SCRIPT)
+    _this_python_has_the_tool(monkeypatch)
+    run = FakeRun(root)
+    assert tc.rerun_in_venv(root, "pytest", root / "x.py", ["-q"], env={}, run=run) == 7
+    [(cmd, _)] = run.calls
+    assert cmd == [str(tc.venv_python(root)), str(root / "x.py"), "-q"]
+    err = capsys.readouterr().err
+    assert "this interpreter is not the tree's .venv; re-running under" in err
+    assert "has no pytest" not in err
+
+
+@pytest.mark.parametrize("env", [{"CI": "true"}, {tc.RERUN_ENV: "1"}], ids=["ci", "a-rerun"])
+def test_ci_and_a_rerun_stay_on_an_interpreter_that_has_the_tool(tmp_path, monkeypatch, env):
+    root = _checkout(tmp_path, LOCKED)
+    _linked(root)
+    _scripts(root, PYTEST_SCRIPT)
+    _this_python_has_the_tool(monkeypatch)
+    run = FakeRun(root)
+    assert tc.rerun_target(root, "pytest", env=env, run=run) is None
+    assert run.calls == []
+
+
+def test_the_trees_own_venv_is_not_handed_over_to_itself(tmp_path, monkeypatch):
+    root = _checkout(tmp_path, LOCKED)
+    _scripts(root, PYTEST_SCRIPT)
+    _this_python_has_the_tool(monkeypatch)
+    monkeypatch.setattr(tc, "runs_tree_venv", lambda r: r == root)
+    assert tc.rerun_target(root, "pytest", env={}, run=FakeRun(root)) is None
+
+
+def test_a_bare_session_tree_is_provisioned_though_the_machine_has_the_tool(tmp_path, monkeypatch):
+    """The same cause one step earlier: with no `.venv` yet, the machine's pytest would run
+    the tests against the machine's packages."""
+    root = _checkout(tmp_path, LOCKED)
+    _linked(root)
+    _this_python_has_the_tool(monkeypatch)
+
+    class Installs(FakeRun):
+        def __call__(self, cmd, **kwargs):
+            done = super().__call__(cmd, **kwargs)
+            _scripts(root, PYTEST_SCRIPT)
+            return done
+
+    run = Installs(root)
+    assert tc.rerun_target(root, "pytest", env={}, run=run) == tc.venv_python(root)
+    assert [cmd for cmd, _ in run.calls] == [["uv", "sync", "--all-extras", "--all-groups"]]
+
+
+@pytest.mark.parametrize(
+    ("linked", "container"), [(False, False), (True, True)], ids=["plain-checkout", "container"]
+)
+def test_only_a_session_tree_is_provisioned_past_a_working_interpreter(
+    tmp_path, monkeypatch, linked, container
+):
+    """A checkout whose owner installed nothing in it, and a container whose image holds the
+    packages, keep the interpreter that already works."""
+    root = _checkout(tmp_path, LOCKED)
+    if linked:
+        _linked(root)
+    _this_python_has_the_tool(monkeypatch, container)
+    run = FakeRun(root)
+    assert tc.rerun_target(root, "pytest", env={}, run=run) is None
+    assert run.calls == []
+
+
+def test_a_venv_that_cannot_be_given_the_tool_leaves_the_working_interpreter(tmp_path, monkeypatch):
+    """Handing over to a venv without pytest would turn a run that works into exit 3."""
+    root = _checkout(tmp_path, LOCKED)
+    _linked(root)
+    _scripts(root)
+    _this_python_has_the_tool(monkeypatch)
+    assert tc.rerun_target(root, "pytest", env={}, run=FakeRun(root, returncode=1)) is None
+
+
+def test_completed_venv_builds_nothing_in_ci(tmp_path):
+    root = _checkout(tmp_path, LOCKED)
+    run = FakeRun(root)
+    assert not tc.completed_venv(root, "pytest", run, ci=True)
+    assert run.calls == []
+    assert tc.completed_venv(root, "pytest", run, ci=False)
+    assert run.calls
+    assert tc.completed_venv(root, "pytest", run, ci=True)
+
+
+def test_has_console_script_reads_either_spelling(tmp_path):
+    root = _checkout(tmp_path, LOCKED)
+    assert not tc.has_console_script(root, "pytest")
+    _scripts(root, "pytest", "ruff.exe")
+    assert tc.has_console_script(root, "pytest") and tc.has_console_script(root, "ruff")
+    assert not tc.has_console_script(root, "mypy")
+
+
+def test_wants_tree_venv_judges_only_a_tool_with_a_console_script(tmp_path, monkeypatch):
+    monkeypatch.setattr(tc, "in_container", lambda: False)
+    root = _checkout(tmp_path, LOCKED)
+    _linked(root)
+    assert tc.wants_tree_venv(root, "pytest")
+    assert not tc.wants_tree_venv(root, "json")
+
+
+def test_in_container_reads_the_marker_docker_leaves(tmp_path):
+    marker = tmp_path / ".dockerenv"
+    assert not tc.in_container(marker)
+    marker.write_text("", encoding="utf-8")
+    assert tc.in_container(marker)
+
+
+def test_a_borrowed_venv_is_never_completed(tmp_path):
+    checkout = _checkout(tmp_path / "checkout", LOCKED)
+    _scripts(checkout)
+    tree = _checkout(tmp_path / "tree", LOCKED)
+    if sys.platform == "win32":  # spelled so mypy narrows `_winapi` off Windows
+        import _winapi
+
+        _winapi.CreateJunction(str(checkout / ".venv"), str(tree / ".venv"))
+    else:
+        (tree / ".venv").symlink_to(checkout / ".venv", target_is_directory=True)
+    assert not tc.incomplete_venv(tree, "pytest")
+
+
+def test_provision_frontend_runs_npm_found_on_path(tmp_path, monkeypatch, capsys):
+    root = _checkout(tmp_path, {"web/package-lock.json": "{}"})
+    monkeypatch.setattr(tc.shutil, "which", lambda name: f"/bin/{name}.cmd")
+    run = FakeRun(root)
+    assert tc.provision_frontend(root, "web", run=run)
+    assert [cmd for cmd, _ in run.calls] == [["/bin/npm.cmd", "ci", "--prefix", "web"]]
+    assert "installing: npm ci --prefix web" in capsys.readouterr().err
+
+
+def test_provision_frontend_without_npm_or_with_a_failed_install_says_no(
+    tmp_path, monkeypatch, capsys
+):
+    root = _checkout(tmp_path, {"package.json": "{}"})
+    monkeypatch.setattr(tc.shutil, "which", lambda name: None)
+    assert not tc.provision_frontend(root, ".", run=FakeRun(root))
+    assert "no npm on PATH" in capsys.readouterr().err
+    monkeypatch.setattr(tc.shutil, "which", lambda name: name)
+    assert not tc.provision_frontend(root, ".", run=FakeRun(root, returncode=1))
+    assert "exited 1" in capsys.readouterr().err
+
+
 # --- a tree `.venv` older than its lock: `resync_if_stale` -----------------------------
 
 
@@ -744,6 +981,120 @@ def test_a_failed_resync_is_reported_and_the_run_carries_on_unstamped(tmp_path, 
     assert "exited 1" in capsys.readouterr().err
     assert not (root / ".venv" / tc.SYNC_STAMP).exists()
     assert tc.stale_dependency(root) == root / "uv.lock", "still stale, so the next run retries"
+
+
+# --- a tree `.venv` on another Python than the pin: `moved_pin` ------------------------
+
+
+def _off_pin(tmp_path: Path, pin: str = "3.14") -> Path:
+    """A synced tree whose `.venv` is on 3.12 and whose manifest pins `pin`."""
+    root = _checkout(tmp_path, LOCKED | {".devkit.toml": f'[python]\nversion = "{pin}"\n'})
+    _venv(root, age=-60)
+    (root / ".venv" / "pyvenv.cfg").write_text("version_info = 3.12\n", encoding="utf-8")
+    return root
+
+
+class Builds(FakeRun):
+    """An install that builds the `.venv` on `version`, as `uv sync --python` does."""
+
+    def __init__(self, root: Path, version: str = "3.14", returncode: int = 0):
+        super().__init__(root, returncode)
+        self.version = version
+
+    def __call__(self, cmd, **kwargs):
+        done = super().__call__(cmd, **kwargs)
+        if kwargs.get("capture_output") and not self.returncode:
+            cfg = self.root / ".venv" / "pyvenv.cfg"
+            cfg.write_text(f"version_info = {self.version}\n", encoding="utf-8")
+        return done
+
+
+@pytest.fixture
+def on_the_machine(monkeypatch):
+    """Judged as on a PC, where the suite itself may run in a container."""
+    monkeypatch.setattr(tc, "in_container", lambda: False)
+
+
+def test_a_moved_python_pin_rebuilds_the_venv_before_the_run(tmp_path, on_the_machine, capsys):
+    """95794d50: 3.12 to 3.14 in `.devkit.toml`, and `run-tests.py --all` printed "passed,
+    the whole suite" from the 3.12 `.venv`."""
+    root = _off_pin(tmp_path)
+    run = Builds(root)
+    assert tc.rerun_in_venv(root, ABSENT, root / "x.py", ["--all"], env={}, run=run) == 7
+    assert [cmd for cmd, _ in run.calls] == [
+        ["uv", "sync", "--all-extras", "--all-groups", "--python", "3.14"],
+        [str(tc.venv_python(root)), str(root / "x.py"), "--all"],
+    ]
+    assert "just rebuilt on Python 3.14; re-running under" in capsys.readouterr().err
+    assert tc.moved_pin(root, ABSENT, {}) == "", "rebuilt once, not on every run"
+
+
+@pytest.mark.parametrize("built", ["", "3.13"], ids=["install-failed", "wrong-python"])
+def test_a_venv_that_cannot_reach_its_pin_stops_the_run(tmp_path, on_the_machine, capsys, built):
+    root = _off_pin(tmp_path)
+    run = Builds(root, built, returncode=0 if built else 1)
+    code = tc.rerun_in_venv(root, ABSENT, root / "run-tests.py", [], env={}, run=run)
+    assert code == tc.UNPROVISIONED
+    assert len(run.calls) == 1, "nothing ran on the wrong Python"
+    assert "pins Python 3.14" in capsys.readouterr().err
+    friction = (root / tc.FRICTION_FILE).read_text(encoding="utf-8")
+    assert friction.startswith("- run-tests.py: toolchain.py could not rebuild")
+    assert tc.venv_python(root).is_file(), "a failed install puts the old .venv back"
+
+
+def test_a_run_from_inside_the_venv_it_must_replace_says_which_python_to_use(
+    tmp_path, on_the_machine, monkeypatch, capsys
+):
+    root = _off_pin(tmp_path)
+    monkeypatch.setattr(tc, "runs_tree_venv", lambda r: r == root)
+    monkeypatch.setattr(tc.venv_pin, "in_use", lambda venv: True)
+    run = Builds(root)
+    code = tc.rerun_in_venv(root, "json", root / "run-tests.py", [], env={}, run=run)
+    assert code == tc.UNPROVISIONED
+    assert run.calls == []
+    assert "run run-tests.py with the machine's `python`" in capsys.readouterr().err
+    assert not (root / tc.FRICTION_FILE).exists(), "the next command fixes it"
+
+
+def test_moved_pin_judges_only_a_venv_this_run_uses_and_may_replace(
+    tmp_path, on_the_machine, monkeypatch
+):
+    root = _off_pin(tmp_path)
+    assert tc.moved_pin(root, ABSENT, {}) == "3.14"
+    assert tc.moved_pin(root, "json", {}) == "", "stays on this interpreter"
+    assert tc.moved_pin(root, ABSENT, {"CI": "true"}) == ""
+    assert tc.moved_pin(root, ABSENT, {tc.RERUN_ENV: "1"}) == ""
+    with monkeypatch.context() as patch:
+        patch.setattr(tc, "borrowed_venv", lambda r: True)
+        assert tc.moved_pin(root, ABSENT, {}) == ""
+    monkeypatch.setattr(tc, "in_container", lambda: True)
+    assert tc.moved_pin(root, ABSENT, {}) == ""
+
+
+def test_a_linked_venv_is_borrowed(tmp_path, monkeypatch):
+    root = _off_pin(tmp_path)
+    assert not tc.borrowed_venv(root)
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == root / ".venv")
+    assert tc.borrowed_venv(root)
+
+
+def test_rebuild_on_pin_answers_why_it_could_not(tmp_path):
+    root = _off_pin(tmp_path)
+    assert "did not finish" in tc.rebuild_on_pin(root, {}, Builds(root, returncode=1))
+    assert tc.rebuild_on_pin(root, {}, Builds(root)) == ""
+
+
+def test_only_a_rebuild_the_caller_cannot_fix_is_filed(tmp_path):
+    script = tmp_path / "run-tests.py"
+    held = tc.venv_pin.IN_USE
+    assert tc.report_off_pin(tmp_path, "3.14", script, held) == tc.UNPROVISIONED
+    assert not (tmp_path / tc.FRICTION_FILE).exists()
+    assert tc.report_off_pin(tmp_path, "3.14", script, "uv failed") == tc.UNPROVISIONED
+    assert (tmp_path / tc.FRICTION_FILE).is_file()
+
+
+def test_a_venv_on_its_pin_has_not_moved(tmp_path, on_the_machine):
+    assert tc.moved_pin(_off_pin(tmp_path, pin="3.12"), ABSENT, {}) == ""
 
 
 # --- a shared sibling held at CI's pin: `align_path_sources` ----------------------------

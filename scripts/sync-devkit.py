@@ -259,6 +259,7 @@ FRONTEND_GATE: str = _lists.FRONTEND_GATE
 DEFAULT_FRONTEND_SRC: str = _lists.DEFAULT_FRONTEND_SRC
 # `getattr`, because the list a consumer's first pull loads may predate the gate; the
 # spelling is the gate's `.devkit.toml` table either way.
+FRONTEND_ROOT_GATE: str = getattr(_lists, "FRONTEND_ROOT_GATE", "frontend-root")
 DESKTOP_GATE: str = getattr(_lists, "DESKTOP_GATE", "desktop")
 NOTIFY_GATE: str = getattr(_lists, "NOTIFY_GATE", "notify")
 NOTIFY_TESTS_GATE: str = getattr(_lists, "NOTIFY_TESTS_GATE", "notify-tests")
@@ -267,6 +268,7 @@ GATED_MANIFEST: dict[str, tuple[str, ...]] = _lists.GATED_MANIFEST
 # The sender's is devkit's own `[paths] app`.
 DEFAULT_GATE_PREFIX: dict[str, str] = {
     FRONTEND_GATE: DEFAULT_FRONTEND_SRC,
+    FRONTEND_ROOT_GATE: "",
     DESKTOP_GATE: "",
     NOTIFY_GATE: "scripts/",
     NOTIFY_TESTS_GATE: "",
@@ -322,6 +324,7 @@ def gate_prefixes(root: Path) -> dict[str, str]:
     prefixes: dict[str, str] = {}
     if src := frontend_src(root):
         prefixes[FRONTEND_GATE] = src
+        prefixes[FRONTEND_ROOT_GATE] = DEFAULT_GATE_PREFIX[FRONTEND_ROOT_GATE]
     if desktop_on(root):
         prefixes[DESKTOP_GATE] = DEFAULT_GATE_PREFIX[DESKTOP_GATE]
     if app := notify_app(root):
@@ -416,10 +419,15 @@ def read_version(root: Path) -> str | None:
 
 
 def git_head(path: Path) -> str | None:
-    """Short HEAD SHA of the git repo at `path`, or None (not a repo / no git)."""
+    """Full HEAD SHA of the git repo at `path`, or None (not a repo / no git).
+
+    Full, never `--short`: an abbreviation's width depends on the clone's object count
+    and `core.abbrev`, so two adoptions of one commit wrote `b952a81` and `b952a81a`
+    to `DEVKIT_VERSION` and their branches conflicted on that line alone (34ebf63d).
+    """
     try:
         result = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--short", "HEAD"],
+            ["git", "-C", str(path), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -2073,7 +2081,7 @@ def report_findings(found: CheckFindings) -> None:
 def run_check(src: Path, manifest: tuple[str, ...]) -> int:
     """The default mode: compare, and say what differs in the words of its remedy."""
     vendored, available = read_version(REPO_ROOT), git_head(src)
-    if available and vendored and vendored != available:
+    if available and vendored and not available.startswith(vendored):
         # Informational only -- drift is decided by content below, not version.
         print(f"sync-harness: vendored {vendored}, shared repo at {available} (newer available).")
     found = check_findings(src, manifest)

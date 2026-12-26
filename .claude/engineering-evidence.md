@@ -269,9 +269,12 @@ git rev-parse origin/main:./.devkit.toml  → the blob
 ```
 
 Spell the path `./.name`, or issue it through the PowerShell tool, which has no such
-layer. `MSYS_NO_PATHCONV=1` in the agent env was proposed and is not the fix: it also
-stops `$HOME` becoming `C:/Users/…` for a native program, and `$HOME` is the spelling the
-isolation guard above requires.
+layer. `MSYS2_ARG_CONV_EXCL` in `.claude/settings.json` exempts revs opening `origin/`,
+`upstream/` or `refs/`, so only another rev needs the `./` spelling
+(`feature/x:./.devkit.toml`). A container's `/tmp/x` becomes `C:/…/Temp/x` the same way:
+prefix `docker exec` with `MSYS_NO_PATHCONV=1`. Setting it in the agent env was
+proposed and is not the fix: it also stops `$HOME` becoming `C:/Users/…` for a native
+program, and `$HOME` is the spelling the isolation guard above requires.
 
 ## Why capped Bash is a blocklist, not a proof obligation
 
@@ -364,20 +367,14 @@ the ledger fixture beside it: the switch lives in the environment of every agent
 on a machine where it is set, so a suite that inherits it is one whose end-to-end hook
 tests pass by agreeing that nothing happened.
 
-## The Bash tool collapses a doubled backslash: why file writes go through Write or Edit
+## Why file writes go through Write or Edit
 
-Not the guard, and not devkit: Claude Code's Bash tool delivers a doubled backslash as a
-single one, inside `<<'EOF'` as well as in a single-quoted argument, so a Python patch
-script written that way arrives with its escapes changed. The one spelling it leaves
-alone is a run of backslashes ending at a `"` (`"\\"` arrives intact, `'\\'` does not),
-which is why the same write is damaged in one file and not the next. Its `assert old in text` fails,
-or worse, the replacement writes a different regex than the one reviewed. On 2026-09-26
-alone five sessions filed it (ledger `f5f07c62`, `c979d748`, `f0997a7c`, `b957e0cf`, and
-the session that retired those), each after the rule already said "use Write or Edit"
-without saying why. What devkit owns is putting the reason where the instruction is read.
+A patch script's `replace` whose search text is not in the file changes nothing and exits
+0. A d2-trader session on 2026-11-06 (ledger `c04b397c`) ran one, and it took three more
+heredocs to see why. Edit refuses the same mistake at once.
 
-With no `assert`, nothing fails at all. A d2-trader session on 2026-11-06 (ledger
-`c04b397c`) patched with `s.replace('''…"\\\\_"…''', …)`, so the tool's halving left a
-search text the file did not hold, `replace` changed nothing, and it took three more
-heredocs to see why. That session was typed by a person, so it had the rule and not
-`agent_tabs.FILE_WRITES`, which only a launch through devkit carries.
+**Three quirks this section used to warn of are gone** from Claude Code, each measured
+byte for byte on 2026-12-25 under 2.1.358. The Bash tool no longer halves a doubled
+backslash, in a quoted heredoc or a single-quoted argument (changed in 2.1.340). Write and
+Edit keep a backslash-u escape as written, and Edit keeps a trailing space. An older
+version still has them.

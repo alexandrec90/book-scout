@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -183,14 +184,21 @@ def lint_python(
     env: dict[str, str] | None = None,
     run: toolchain.Runner = subprocess.run,
 ) -> str:
-    """The interpreter to run the lint runner under: the tree's `.venv` when this one lacks ruff.
+    """The interpreter to run the lint runner under: the tree's `.venv` when this one lacks
+    ruff or is not the tree's own.
 
     `lint-all.py` is project-owned, so a project's copy can predate the template's own
     re-run under the venv -- and that copy, handed an interpreter without ruff or mypy,
     skips both and prints `clean`, the gate passing on a check that never ran (db3e57f7,
     roguelike). Choosing the interpreter here reaches every such copy from the vendored
-    side; `toolchain.rerun_target` is the same ladder the template's runner climbs.
+    side; `toolchain.rerun_target` is the same ladder the template's runner climbs. A
+    `.venv` the Python pin has moved past is rebuilt here for the same reason, and because
+    the runner, once started under that `.venv`, can no longer replace it on Windows.
     """
+    environ = os.environ if env is None else env
+    if toolchain.moved_pin(root, "ruff", environ):
+        if refused := toolchain.rebuild_on_pin(root, environ, run):
+            print(f"ship: the lint gate's .venv is off its pin: {refused}", file=sys.stderr)
     target = toolchain.rerun_target(root, "ruff", env, run)
     return sys.executable if target is None else str(target)
 
